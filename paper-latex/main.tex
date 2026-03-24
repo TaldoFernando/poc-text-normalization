@@ -1,0 +1,294 @@
+\documentclass[10pt, a4paper, twocolumn]{article}
+
+% --- PACOTES FUNDAMENTAIS ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[portuguese]{babel}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage[margin=1.5cm, columnsep=0.8cm]{geometry}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage[section]{placeins}
+\usepackage{microtype}
+\setcounter{secnumdepth}{2}
+
+% --- DADOS DO DOCUMENTO ---
+\title{\vspace{-1.2cm}\textbf{Normalização Semântica e Extração de Atributos Fiscais via LLMs:}\\\textbf{Uma Idealização Aplicada a Dados da SEFAZ}}
+\author{
+    Brenno H. A. S. Costa\\
+    Fernando d'Ávila Filho\\
+    \vspace{0.2cm}
+    \textit{Secretaria da Fazenda (SEFAZ) -- Projeto de Pesquisa Aplicada em IA}
+}
+\date{24 de março de 2026}
+
+\begin{document}
+\raggedbottom
+\maketitle
+
+\begin{abstract}
+Este artigo consolida, em formato acadêmico, o documento arquitetural da Idealização (versão 1.0) e sua implementação prática em notebook para normalização semântica de descrições fiscais no campo \texttt{XPROD}. A proposta substitui a dependência de GTIN por uma arquitetura orientada a semântica com LLMs, composta por blocagem lexical (BM25), processamento em lote, extração estruturada em JSON e validação defensiva anti-truncamento. A validação empírica foi executada sobre 161 itens rotulados (\textit{ground truth}) e alcançou Macro F1-Score de 93{,}58\%, com F1 de 87{,}80\% para \textit{Nome\_Normalizado}, 96{,}13\% para \textit{Quantidade} e 96{,}79\% para \textit{Unidade\_Medida}. No eixo operacional, observou-se BM25 com 5{,}45ms por consulta (P95 10{,}18ms), LLM com 105{,}79 tokens por item, custo médio de US\$ 0{,}004389 por item e latência média de 7{,}23s por lote de 15 itens. Os resultados sustentam viabilidade técnica, econômica e de governança para adoção gradual em ambiente fiscal.
+\end{abstract}
+
+\section{Introdução}
+O ecossistema de NF-e e NFC-e processa volume massivo de transações e depende, em etapas críticas de auditoria e inteligência fiscal, da qualidade semântica das descrições de produto. O campo \texttt{XPROD}, embora central para entendimento do item comercializado, é preenchido de forma livre e heterogênea por emissores com diferentes maturidades tecnológicas.
+
+Na prática, isso produz descrições curtas, ruidosas e ambíguas: siglas de domínio, erros ortográficos, ruído de rastreabilidade, codificações internas e inconsistência de unidade/quantidade. Como consequência, tarefas como consolidação de produtos, comparação temporal de preços e detecção de divergência tributária tornam-se estruturalmente frágeis.
+
+A abordagem histórica baseada em GTIN é útil, mas insuficiente: em bases de varejo, há ausência recorrente, preenchimento inválido e reaproveitamento indevido de códigos. Este trabalho propõe uma alternativa: tratar \texttt{XPROD} como problema de interpretação semântica de alta escala, com LLMs e engenharia de software orientada a confiabilidade.
+
+Contribuição deste artigo: (i) formalizar o documento arquitetural da Idealização em estrutura científica; (ii) demonstrar aplicação fim a fim no notebook da Idealização; (iii) apresentar validação integrada (qualidade + custo + latência + resiliência) em cenário controlado da SEFAZ.
+
+\section{Contexto, Escopo e Objetivos}
+\subsection{Contexto e motivação}
+O projeto nasce de uma dor operacional concreta: o \texttt{XPROD} não possui padrão nativo de preenchimento, mas concentra informação essencial para inferência tributária. Em bases reais, observa-se coexistência de abreviações não padronizadas, ruído de ERP, marcas truncadas e unidades inconsistentes.
+
+\subsection{Escopo da Idealização}
+No horizonte da Idealização, estão incluídos: ingestão e blocagem semântica; empacotamento em lote; inferência via API de LLM com \textit{few-shot}; validação de saída; persistência estruturada; benchmark de qualidade e benchmark operacional.
+
+Ficam fora de escopo desta fase: classificação NCM automática em produção, integração em tempo real com sistemas transacionais e fine-tuning proprietário.
+
+\subsection{Objetivos de qualidade}
+As metas de qualidade por atributo definidas no documento arquitetural da Idealização são:
+\begin{table}[H]
+\centering
+\caption{Metas de F1 por atributo (Idealização v1.0)}
+\label{tab:metas_idealizacao}
+\begin{tabular}{lc}
+\toprule
+\textbf{Atributo} & \textbf{Meta de F1} \\
+\midrule
+Nome\_Normalizado & $\geq 0{,}90$ \\
+Quantidade & $\geq 0{,}95$ \\
+Unidade\_Medida & $\geq 0{,}88$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Definição do Problema Técnico}
+\subsection{Desafios de NLP em texto fiscal curto}
+O \texttt{XPROD} é \textit{short-text} de alta densidade semântica: em poucos caracteres coexistem nome comercial, apresentação, concentração e unidade. Há pouca estrutura sintática, o que reduz eficácia de regras rígidas e modelos que dependem de contexto frasal amplo.
+
+\subsection{Limites de abordagens tradicionais}
+Regex puro exige manutenção contínua e não escala com diversidade de emissores. NER clássico supervisionado depende de grandes volumes rotulados por domínio. Além disso, a variabilidade intersetorial (farmácia, alimentos, higiene, bazar) cria múltiplos dialetos textuais na mesma base fiscal.
+
+\subsection{Viabilidade computacional}
+Comparação ingênua de todos contra todos é inviável em escala estadual. O desenho arquitetural adota blocagem prévia para reduzir espaço de busca e reservar inferência LLM para lotes com alta probabilidade semântica de correspondência.
+
+\section{Fundamentação Teórica e Trabalhos Relacionados}
+\subsection{Recuperação da informação para blocagem}
+Comparações par-a-par em grandes bases textuais implicam custo quadrático, inviável em escala estadual. Alves (2024), no contexto do STEPMatch, reforça a necessidade de blocagem para reduzir o espaço de busca antes de etapas de matching semântico profundo.
+
+Neste trabalho, o BM25 foi adotado como mecanismo de recuperação lexical de candidatos, por ser interpretável, eficiente e operacionalmente econômico para a fase inicial do pipeline.
+
+\subsection{Extração e normalização com LLMs}
+Brinkmann et al. (2024) mostram que \textit{few-shot learning} melhora de forma consistente a extração estruturada de atributos de produto. A arquitetura implementada segue três operações centrais: (i) \textit{Name Expansion}, (ii) \textit{String Wrangling} e (iii) \textit{UoM Normalization}.
+
+\subsection{Segmentação em lote e fenômeno de preguiça}
+Santos e Dorneles (2024) evidenciam ganhos de eficiência com segmentação em lotes e, simultaneamente, alertam para o fenômeno de \textit{laziness} em lotes extensos, quando o modelo passa a truncar ou simplificar saídas.
+
+Esse risco motivou a camada anti-preguiça proposta neste trabalho, com validação de completude e reprocessamento automático de lotes inválidos.
+
+\section{Decisões Arquiteturais (ADRs)}
+As decisões centrais da Idealização foram formalizadas para reduzir acoplamento e aumentar auditabilidade:
+
+\begin{itemize}
+    \item \textbf{ADR-001 -- Batching de 15 itens:} substitui chamada linha a linha e equilibra custo/latência/qualidade.
+    \item \textbf{ADR-002 -- Few-shot com base ELEVEN:} prioriza implantação rápida sem custo de fine-tuning.
+    \item \textbf{ADR-003 -- Saída estruturada (JSON mode / function calling):} reforça contrato de dados e elimina parsing frágil.
+    \item \textbf{ADR-004 -- Blocagem BM25:} reduz espaço de comparação antes da inferência LLM.
+\end{itemize}
+
+\section{Arquitetura do Pipeline de Processamento}
+O pipeline arquitetural é composto por quatro blocos principais, com persistência final em tabela normalizada:
+
+\textbf{Bloco 1 --- Ingestão e Blocagem (BM25).}\
+Realiza ingestão dos dados brutos, normalização textual inicial e indexação BM25. A recuperação dos top-$k$ candidatos reduz drasticamente o espaço de comparação e evita estratégia de força bruta $\mathcal{O}(n^2)$.
+
+\textbf{Bloco 2 --- Batching controlado.}\\
+Empacota descrições semanticamente próximas em lotes de 15 itens, com rastreabilidade por \textit{batch id} e preparação para reprocessamento em caso de falha.
+
+\textbf{Bloco 3 --- Motor LLM com engenharia de prompt.}\\
+Executa inferência com LLM (GPT-4o como baseline da Idealização), temperatura zero, saída forçada em JSON e exemplos \textit{golden} (base ELEVEN) para extração determinística.
+
+\textbf{Bloco 4 --- Camada anti-preguiça (inovação).}\\
+Valida schema, completude, truncamento e tipos. Em falha, aplica retentativa com \textit{backoff}; após limite configurado, encaminha lote para fila de revisão.
+
+\subsection{Tabela normalizada de saída}
+Para rastreabilidade e auditoria, o pipeline persiste: \texttt{ID\_NOTA}, \texttt{XPROD\_ORIGINAL}, \texttt{NOME\_NORMALIZADO}, \texttt{QUANTIDADE}, \texttt{UNIDADE\_MEDIDA}, \texttt{DESCRICAO\_CANONICA}, \texttt{NCM\_ORIGINAL}, \texttt{VPROD}, \texttt{BATCH\_ID}, \texttt{PROCESSADO\_EM} e \texttt{VERSAO\_PROMPT}.
+
+\section{Engenharia de Prompt}
+\subsection{Estrutura em camadas}
+O prompt de produção foi organizado em quatro camadas: \textit{Role Description}, \textit{Task Description}, \textit{Business Rules} e \textit{Output Schema}. A mensagem de usuário inclui exemplos \textit{golden} e lote atual.
+
+\subsection{Regras centrais de negócio}
+As regras explícitas incluem: expansão de siglas, limpeza de ruídos operacionais, normalização de unidade e restrição crítica para evitar multiplicação indevida de embalagem/fardo na extração de quantidade unitária.
+
+\subsection{Contrato de resposta}
+O contrato JSON exige três campos obrigatórios por item: \texttt{Nome\_Normalizado}, \texttt{Quantidade} e \texttt{Unidade\_Medida}. A camada de validação rejeita lote com ausência de chaves, truncamento ou cardinalidade inconsistente.
+
+\section{Aplicação Prática no Notebook da Idealização}
+Esta pesquisa não se limita ao desenho arquitetural: a Idealização foi materializada em notebook executável com classes, funções e fluxo operacional completo. A implementação cobre:
+
+\begin{itemize}
+    \item \textbf{Domínio e blocagem:} \texttt{TextNormalizer} e \texttt{SemanticBlocker};
+    \item \textbf{Inferência:} \texttt{ProductionFiscalLLMEngine} com saída JSON forçada;
+    \item \textbf{Resiliência:} \texttt{OutputValidator} e \texttt{ResilientFiscalLLMEngine};
+    \item \textbf{Validação científica:} \texttt{ScientificBenchmark} com regras por atributo;
+    \item \textbf{Benchmark operacional:} medição de tokens, custo e latência por lote.
+\end{itemize}
+
+Além da execução principal, o notebook gera automaticamente template de \textit{ground truth}, organiza inferência em lotes, registra falhas e consolida relatório final de validação.
+
+\section{Validação Integrada: Metodologia, Resultados e Benchmarking}
+\subsection{Protocolo experimental}
+A validação foi dividida em dois eixos complementares:
+\begin{itemize}
+    \item \textbf{Eixo A -- Qualidade de extração:} precisão, recall e F1 por atributo em amostra \textit{ground truth} de 161 itens.
+    \item \textbf{Eixo B -- Eficiência operacional:} tokens, custo e latência por lote no pipeline de inferência.
+\end{itemize}
+
+O processamento foi executado em lotes de 15 itens, com política de retentativa e controle de completude por lote.
+
+\subsection{Métricas}
+Foram calculadas Precisão, Recall e F1 por atributo. A política de matching adotada foi:
+\begin{itemize}
+    \item \textbf{Nome\_Normalizado}: matching semântico com \textit{fuzzy threshold} de 85\%;
+    \item \textbf{Quantidade}: comparação estrita numérica;
+    \item \textbf{Unidade\_Medida}: comparação estrita/canônica (sem aproximação semântica).
+\end{itemize}
+
+\subsection{Resultados de qualidade (Eixo A)}
+A Tabela \ref{tab:resultados_extracao} resume os resultados da extração por atributo.
+
+\begin{table}[H]
+\centering
+\caption{Desempenho de extração (benchmark de qualidade)}
+\label{tab:resultados_extracao}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Atributo} & \textbf{Precisão} & \textbf{Recall} & \textbf{F1} \\
+\midrule
+Nome\_Normalizado & 78{,}26\% & 100{,}00\% & 87{,}80\% \\
+Quantidade & 92{,}55\% & 100{,}00\% & 96{,}13\% \\
+Unidade\_Medida & 93{,}79\% & 100{,}00\% & 96{,}79\% \\
+\midrule
+\textbf{Macro F1} & \multicolumn{3}{c}{\textbf{93{,}58\%}} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Os resultados superam, no conjunto, as metas mínimas da Idealização para \textit{Quantidade} e \textit{Unidade\_Medida}, e aproximam \textit{Nome\_Normalizado} da meta, mantendo desempenho global robusto. Em termos práticos, a principal fonte residual de erro está em variações lexicais de marca/apresentação no atributo de nome.
+
+\subsection{Resultados operacionais (Eixo B)}
+A medição operacional da implementação no notebook apresentou:
+
+\begin{itemize}
+    \item \textbf{BM25}: 5{,}45ms por consulta (P95 = 10{,}18ms);
+    \item \textbf{LLM}: 105{,}79 tokens por item;
+    \item \textbf{Custo}: US\$ 0{,}004389 por item (pricing aplicado no benchmark);
+    \item \textbf{Latência}: 7{,}23s por lote de 15 itens (P95 = 8{,}14s).
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{Resumo executivo do benchmark operacional}
+\label{tab:resumo_operacional}
+\begin{tabular}{lc}
+\toprule
+\textbf{Indicador} & \textbf{Valor} \\
+\midrule
+Lotes avaliados (LLM) & 8 \\
+Latência média por lote & 7{,}23s \\
+Latência P95 por lote & 8{,}14s \\
+Tokens totais (8 lotes) & 12.695 \\
+Tokens médios por item & 105{,}79 \\
+Custo total (8 lotes) & US\$ 0{,}52665 \\
+Custo médio por item & US\$ 0{,}004389 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Esses números indicam viabilidade de processamento assíncrono em lote, com custo unitário baixo e latência controlada para contexto de auditoria assistida.
+
+\subsection{Validação de resiliência}
+No fluxo de execução, a camada anti-preguiça demonstrou comportamento esperado: lotes com inconsistência de resposta foram reprocessados automaticamente até aprovação pelo validador, preservando integridade de schema e completude do array de saída.
+
+\section{Inovações sobre o Estado da Arte}
+As principais contribuições incrementais sobre a literatura são:
+\begin{itemize}
+    \item \textbf{Camada anti-preguiça com reprocessamento automático}: aborda explicitamente truncamento em lote;
+    \item \textbf{UoM com validação estrita e possibilidade de \textit{tool calling}}: separa extração semântica de cálculo determinístico;
+    \item \textbf{Descrição canônica sintetizada por LLM}: alternativa ao voto majoritário textual em clusters;
+    \item \textbf{Contexto multiatributo (XPROD + NCM + VPROD)}: reduz ambiguidades em descrições curtas;
+    \item \textbf{Pipeline desacoplado (extração direta + normalização)}: modo contingencial quando há degradação por atributo.
+\end{itemize}
+
+\section{Plano de Contingência}
+\subsection{Gatilhos operacionais}
+\begin{table}[H]
+\centering
+\footnotesize
+\caption{Gatilhos de contingência operacional}
+\label{tab:contingencia}
+\begin{tabularx}{\columnwidth}{>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Gatilho} & \textbf{Ação} \\
+\midrule
+F1 de UoM $<$ 0{,}85 & Ativar modo desacoplado (2 estágios) \\
+Truncamento $>$ 5\% & Reduzir lote de 15 para 10 \\
+Falha de schema $>$ 2\% & Reforçar prompt e exemplos negativos \\
+Latência média $>$ 45 s/lote & Paralelizar filas com limites de concorrência \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Riscos e Mitigações}
+\begin{table}[H]
+\centering
+\scriptsize
+\caption{Riscos e mitigadores da arquitetura}
+\label{tab:riscos}
+\begin{tabularx}{\columnwidth}{>{\raggedright\arraybackslash}p{0.30\columnwidth}>{\centering\arraybackslash}p{0.12\columnwidth}>{\centering\arraybackslash}p{0.14\columnwidth}>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Risco} & \textbf{Prob.} & \textbf{Impacto} & \textbf{Mitigação} \\
+\midrule
+Alucinação em nomes & Média & Alto & Dicionário de domínio + validação \\
+Custo de API acima do previsto & Baixa & Médio & Controle de tokens por lote \\
+Drift de modelo/API & Média & Médio & \textit{Pin} de versão e fallback \\
+Dados sensíveis & Alta & Alto & Anonimização na Idealização \\
+F1 abaixo da meta & Média & Alto & Pipeline desacoplado e ajuste de prompt \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Conclusão e Visão de Futuro}
+A Idealização validou empiricamente que LLMs, quando acoplados a blocagem lexical e validação defensiva de saída, normalizam descrições fiscais ruidosas com qualidade elevada e custo operacional controlado.
+
+Como evolução imediata, propõe-se:
+\begin{itemize}
+    \item classificar automaticamente NCM sobre a base normalizada;
+    \item estimar recuperação tributária por divergência entre NCM declarado e NCM sugerido;
+    \item ampliar benchmark com estudo de ablação (com/sem contexto NCM e preço);
+    \item evoluir para monitoramento contínuo de anomalias por emissor.
+\end{itemize}
+
+Em termos institucionais, a contribuição central deste trabalho é demonstrar que uma arquitetura robusta de IA fiscal não depende apenas do modelo: depende do acoplamento entre desenho de pipeline, contrato de dados, validação defensiva e governança de execução. É essa combinação que torna o uso de LLM tecnicamente confiável para o contexto da SEFAZ.
+
+\section{Referências}
+\begin{itemize}
+    \item DI OLIVEIRA, V. et al. (2022). \textit{ELEVEN Data-Set: A Labeled Set of Descriptions of Goods Captured from Brazilian Electronic Invoices}. SBC.
+    \item BRINKMANN, A. et al. (2024). \textit{Using LLMs for the Extraction and Normalization of Product Attribute Values}. SIGIR / arXiv.
+    \item SANTOS, V. S.; DORNELES, C. F. (2024). \textit{Unveiling the Segmentation Power of LLMs: Zero-Shot Invoice Item Description Analysis}.
+    \item ALVES, A. L. F. (2024). \textit{STEPMatch: Identificação de correspondências entre produtos a partir de descrições textuais curtas}. UFRGS.
+    \item KIECKBUSCH, D. S. (2022). \textit{SCAN-NF: a Machine Learning System for Invoice Product Transaction Classification Through Short-Text Processing}. UFRGS.
+    \item OpenAI. \textit{API Pricing and Model Documentation}. Disponível em: \url{https://platform.openai.com/}. Acesso em: 24 mar. 2026.
+\end{itemize}
+
+\end{document}
